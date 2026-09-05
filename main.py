@@ -1,4 +1,5 @@
 import os
+import gc
 import time
 import sqlite3
 import threading
@@ -6,8 +7,9 @@ import logging
 import sys
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-
 import requests
+http = requests.Session()
+http.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -168,7 +170,7 @@ def telegram_send(text, chat_id=None):
             "text": text,
             "disable_web_page_preview": True
         }
-        r = requests.post(url, json=payload, timeout=20)
+        r = http.post(url, json=payload, timeout=20)
         
         if r.ok:
             log.info("✅ Telegram mesajı başarıyla iletildi.")
@@ -215,7 +217,7 @@ def get_all_symbols():
     if not fetched:
         try:
             url = "https://www.isyatirim.com.tr/_layouts/15/IsYatirim.MusteriKanali/CommonData.aspx/GetHisseList"
-            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            r = http.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
             if r.ok:
                 data = [item["code"] for item in r.json() if "code" in item and item["code"]]
                 if len(data) >= 300:
@@ -234,7 +236,7 @@ def get_all_symbols():
                 "columns": ["name"],
                 "range": [0, 1000]
             }
-            r = requests.post(tv_url, json=payload, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            r = http.post(tv_url, json=payload, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
             if r.ok:
                 data = r.json().get("data", [])
                 tv_fetched = [item["s"].split(":")[-1] for item in data if "s" in item]
@@ -248,7 +250,7 @@ def get_all_symbols():
     if not fetched:
         try:
             gh_url = "https://raw.githubusercontent.com/fawazahmed0/currency-api/1/bist.json"
-            r = requests.get(gh_url, timeout=10)
+            r = http.get(gh_url, timeout=10)
             if r.ok:
                 data = r.json()
                 if isinstance(data, list) and len(data) >= 300:
@@ -351,7 +353,7 @@ def technical_analysis(daily, four_hour):
 def fundamental_score(symbol):
     try:
         url = f"https://www.isyatirim.com.tr/_layouts/15/IsYatirim.MaliTablolar/MaliTablo.aspx/GetOranlar?hisse={symbol}"
-        r = requests.get(
+        r = http.get(
             url, 
             headers={"User-Agent": "Mozilla/5.0", "X-Requested-With": "XMLHttpRequest", "Connection": "close"}, 
             timeout=4
@@ -401,7 +403,7 @@ def market_regime():
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
         url = "https://query1.finance.yahoo.com/v8/finance/chart/XU100.IS?range=1y&interval=1d"
         
-        res = requests.get(url, headers=headers, timeout=10)
+        res = http.get(url, headers=headers, timeout=10)
         data = res.json()
         
         prices = data['chart']['result'][0]['indicators']['quote'][0]['close']
@@ -540,7 +542,7 @@ def analyze_symbol(symbol):
 
         # 1. ESNETME: 50 gün şartını 20 güne çektik
         if len(daily) < 20:
-            return None, True, "SPECIAL_DAILY_DATA"
+            return None, False, "SPECIAL_DAILY_DATA"
 
         d = daily.copy()
         d["ema20"] = ema(d["close"], 20)
@@ -796,6 +798,8 @@ def scan_market(chat_id=None):
                 log.error(
                     f"Analiz hatası ({symbol}): {e}"
                 )
+            finally:
+                gc.collect()
 
         # ============================================================
         # NORMAL SİNYALLERİ SIRALA
@@ -1082,38 +1086,17 @@ def track_open_signals():
                 time.sleep(300)
                 continue
 
-            symbols_list = [yahoo_symbol(s["symbol"]) for s in signals]
-            
-            # Tüm açık hisselerin verisini tek seferde indir
-            data = yf.download(
-                tickers=symbols_list,
-                period="1d",
-                interval="5m",
-                group_by="ticker",
-                progress=False,
-                threads=True
-            )
-
             for s in signals:
                 sym = s["symbol"]
-                y_sym = yahoo_symbol(sym)
-
                 try:
-                    if len(signals) == 1:
-                        df = data.dropna().copy()
-                    else:
-                        if isinstance(data.columns, pd.MultiIndex) and y_sym in data.columns.get_level_values(0):
-                            df = data[y_sym].dropna().copy()
-                        else:
-                            df = pd.DataFrame()
+                    # Hisseleri toplu indirip RAM'i şişirmek yerine tek tek çekiyoruz
+                    df = get_history(sym, period="1d", interval="5m")
 
                     if df.empty:
                         continue
 
-                    # Sütun isimlerini garanti olarak küçük harfe çevir
                     df.columns = [str(col).lower() for col in df.columns]
 
-                    # SADECE SİNYAL OLUŞTUKTAN SONRAKİ MUMları takip et
                     signal_dt = datetime.fromisoformat(s["signal_time"])
                     if signal_dt.tzinfo is None:
                         signal_dt = signal_dt.replace(tzinfo=TZ)
@@ -1131,7 +1114,7 @@ def track_open_signals():
                     last_high = float(df_after_signal["high"].max())
                     last_low = float(df_after_signal["low"].min())
                     last_close = float(df_after_signal["close"].iloc[-1])
-                    # 1. ÇİFT İHLAL KONTROLÜ (Aynı mumda ikisi de olduysa Stop say)
+
                     if last_high >= s["target"] and last_low <= s["stop"]:
                         db = get_db()
                         db.execute(
@@ -1149,7 +1132,6 @@ def track_open_signals():
                             f"🏁 Kapanış: {last_close:.2f}"
                         )
 
-                    # 2. SADECE HEDEF KONTROLÜ
                     elif last_high >= s["target"]:
                         db = get_db()
                         db.execute(
@@ -1167,7 +1149,6 @@ def track_open_signals():
                             f"🏁 Kapanış: {last_close:.2f}"
                         )
 
-                    # 3. SADECE STOP KONTROLÜ
                     elif last_low <= s["stop"]:
                         db = get_db()
                         db.execute(
@@ -1187,6 +1168,8 @@ def track_open_signals():
 
                 except Exception as ex:
                     log.error(f"Sinyal takip hatası ({sym}): {ex}")
+                finally:
+                    gc.collect()  # Her hisse kontrolünden sonra RAM'i boşalt
 
             time.sleep(300)
 
@@ -1210,7 +1193,7 @@ def telegram_poll_loop():
     while True:
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates?offset={offset}&timeout=10"
-            r = requests.get(url, timeout=30)
+            r = http.get(url, timeout=30)
             if r.ok:
                 updates = r.json().get("result", [])
                 for update in updates:
